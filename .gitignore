@@ -1,0 +1,5 @@
+/data/
+/send
+*.test
+*.out
+.env
