@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/mail"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -339,7 +340,7 @@ func TestCampaignOverSMTPWithUnsubscribe(t *testing.T) {
 	}
 
 	// Unsubscribe link works without the API key, then the contact is excluded.
-	resp, err := http.Get(unsubHdr)
+	resp, err := http.PostForm(unsubHdr, url.Values{"confirm": {"1"}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -411,5 +412,92 @@ func TestSendWithoutSMTP(t *testing.T) {
 	var e map[string]string
 	if code := c.call("POST", "/campaigns/"+cp.ID+"/send", nil, &e); code != 503 || !strings.Contains(e["error"], "SMTP") {
 		t.Fatalf("no smtp %d %v", code, e)
+	}
+}
+
+// Mail scanners open every link in a message, so opening the link must not
+// unsubscribe anyone by itself.
+func TestOpeningUnsubscribeLinkOnlyAsks(t *testing.T) {
+	s, c := newServer(t, nil)
+	var ct Contact
+	c.call("POST", "/contacts", map[string]any{"email": "a@example.com"}, &ct)
+	link := s.PublicURL + "/unsubscribe/" + unsubToken(s.Store.s.UnsubSecret, ct.ID)
+	resp, err := http.Get(link)
+	if err != nil {
+		t.Fatal(err)
+	}
+	page, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != 200 || !strings.Contains(string(page), `method="post"`) {
+		t.Fatalf("page: %d %s", resp.StatusCode, page)
+	}
+	c.call("GET", "/contacts/"+ct.ID, nil, &ct)
+	if ct.Unsubscribed {
+		t.Fatal("a GET unsubscribed the contact")
+	}
+	resp, err = http.Post(link, "application/x-www-form-urlencoded", strings.NewReader("confirm=1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if ctype := resp.Header.Get("Content-Type"); resp.StatusCode != 200 || !strings.HasPrefix(ctype, "text/html") {
+		t.Fatalf("confirm: %d %s", resp.StatusCode, ctype)
+	}
+	c.call("GET", "/contacts/"+ct.ID, nil, &ct)
+	if !ct.Unsubscribed {
+		t.Fatal("confirming did not unsubscribe")
+	}
+}
+
+// Editing a contact must not quietly put someone back on the list.
+func TestEditingContactKeepsUnsubscribed(t *testing.T) {
+	_, c := newServer(t, nil)
+	var ct Contact
+	c.call("POST", "/contacts", map[string]any{"email": "a@example.com", "unsubscribed": true}, &ct)
+	c.call("PUT", "/contacts/"+ct.ID, map[string]any{"email": "a@example.com", "name": "Ada"}, &ct)
+	if !ct.Unsubscribed || ct.Name != "Ada" {
+		t.Fatalf("after edit: %+v", ct)
+	}
+	c.call("PUT", "/contacts/"+ct.ID, map[string]any{"email": "a@example.com", "unsubscribed": false}, &ct)
+	if ct.Unsubscribed {
+		t.Fatal("explicit resubscribe ignored")
+	}
+}
+
+func TestFromNameIsEncoded(t *testing.T) {
+	raw, err := Message{From: "Zoë <z@example.com>", To: "a@example.com", Subject: "s", Text: "t"}.Bytes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	head, _, _ := strings.Cut(string(raw), "\r\n\r\n")
+	for _, b := range []byte(head) {
+		if b > 126 {
+			t.Fatalf("raw non-ASCII byte in headers: %q", head)
+		}
+	}
+}
+
+// A mail server that accepts the connection and then says nothing used to
+// leave a campaign "sending" forever.
+func TestSilentSMTPServerTimesOut(t *testing.T) {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	old := smtpTimeout
+	smtpTimeout = 200 * time.Millisecond
+	defer func() { smtpTimeout = old }()
+	done := make(chan error, 1)
+	go func() {
+		done <- SMTPSender{Host: "127.0.0.1", Port: l.Addr().(*net.TCPAddr).Port}.Send("a@example.com", "b@example.com", []byte("x"))
+	}()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("no error")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Send is stuck")
 	}
 }

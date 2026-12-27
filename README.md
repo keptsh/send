@@ -54,7 +54,7 @@ email also carries `List-Unsubscribe` and `List-Unsubscribe-Post` headers
 |---|---|---|
 | GET | `/healthz` | `{"ok":true,"service":"send","version":"0.1.0"}` (no auth) |
 | POST / GET | `/contacts` | Create `{"email","name","tags":[],"attributes":{},"unsubscribed":false}` / list (`?tag=`) |
-| GET / PUT / DELETE | `/contacts/{id}` | Read / replace / delete a contact |
+| GET / PUT / DELETE | `/contacts/{id}` | Read / replace / delete a contact. Leaving out `unsubscribed` keeps it as it is |
 | POST / GET | `/segments` | Create `{"name","tags":[],"match":"any\|all"}` (no tags = everyone) / list with member counts |
 | GET / PUT / DELETE | `/segments/{id}` | Read / replace / delete |
 | GET | `/segments/{id}/contacts` | Subscribed contacts in the segment |
@@ -65,7 +65,7 @@ email also carries `List-Unsubscribe` and `List-Unsubscribe-Post` headers
 | GET | `/campaigns/{id}` | Status `draft`, `sending`, `sent` (or `interrupted` after a restart mid-send) and counts |
 | POST | `/campaigns/{id}/send` | Start sending in the background → 202. 409 if already sent, 503 if SMTP is not configured |
 | GET | `/log` | Send log, newest first. Filters: `campaign_id`, `status` (`sent\|failed\|skipped`), `limit` (≤1000) |
-| GET / POST | `/unsubscribe/{token}` | Signed link from each email (no API key). GET shows a page, POST answers JSON |
+| GET / POST | `/unsubscribe/{token}` | Signed link from each email (no API key). GET shows a page with a button and changes nothing, so mail scanners that open links cannot unsubscribe people. POST unsubscribes |
 
 Errors are `{"error":"message"}` with a matching status code. Contacts who
 unsubscribe are excluded from segments and skipped if they unsubscribe

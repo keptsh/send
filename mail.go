@@ -24,6 +24,10 @@ import (
 	"time"
 )
 
+// smtpTimeout bounds one whole delivery, so a mail server that stops answering
+// fails that message instead of stalling the campaign.
+var smtpTimeout = 60 * time.Second
+
 var varRe = regexp.MustCompile(`\{\{\s*([A-Za-z0-9_.-]+)\s*\}\}`)
 
 // render replaces {{var}} placeholders. Unknown variables become empty.
@@ -82,7 +86,11 @@ func (m Message) Bytes() ([]byte, error) {
 			host = d
 		}
 	}
-	h("From", m.From)
+	from := m.From
+	if a, err := mail.ParseAddress(from); err == nil {
+		from = a.String() // encodes a non-ASCII display name
+	}
+	h("From", from)
 	h("To", m.To)
 	h("Subject", mime.QEncoding.Encode("utf-8", oneLine(m.Subject)))
 	h("Date", time.Now().UTC().Format(time.RFC1123Z))
@@ -162,11 +170,20 @@ func (s SMTPSender) Send(from, to string, msg []byte) error {
 	if s.User != "" {
 		auth = smtp.PlainAuth("", s.User, s.Pass, s.Host)
 	}
-	if s.Port != 465 {
-		return smtp.SendMail(addr, auth, envFrom, []string{to}, msg)
+	d := &net.Dialer{Timeout: smtpTimeout}
+	tlsConf := &tls.Config{ServerName: s.Host}
+	var conn net.Conn
+	var err error
+	if s.Port == 465 {
+		conn, err = tls.DialWithDialer(d, "tcp", addr, tlsConf)
+	} else {
+		conn, err = d.Dial("tcp", addr)
 	}
-	conn, err := tls.DialWithDialer(&net.Dialer{Timeout: 30 * time.Second}, "tcp", addr, &tls.Config{ServerName: s.Host})
 	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	if err := conn.SetDeadline(time.Now().Add(smtpTimeout)); err != nil {
 		return err
 	}
 	c, err := smtp.NewClient(conn, s.Host)
@@ -174,6 +191,13 @@ func (s SMTPSender) Send(from, to string, msg []byte) error {
 		return err
 	}
 	defer c.Close()
+	if s.Port != 465 {
+		if ok, _ := c.Extension("STARTTLS"); ok {
+			if err := c.StartTLS(tlsConf); err != nil {
+				return err
+			}
+		}
+	}
 	if auth != nil {
 		if err := c.Auth(auth); err != nil {
 			return err

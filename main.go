@@ -9,7 +9,7 @@ import (
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
-	"html"
+	"html/template"
 	"log"
 	"net/http"
 	"net/mail"
@@ -46,7 +46,8 @@ func main() {
 		srv.Sender = SMTPSender{Host: h, Port: p, User: os.Getenv("KEPT_SMTP_USER"), Pass: os.Getenv("KEPT_SMTP_PASS")}
 	}
 	log.Printf("%s %s listening on :%s (data %s, smtp %v)", serviceName, version, port, dataDir, srv.Sender != nil)
-	log.Fatal(http.ListenAndServe(":"+port, srv.Handler()))
+	hs := &http.Server{Addr: ":" + port, Handler: srv.Handler(), ReadHeaderTimeout: 10 * time.Second}
+	log.Fatal(hs.ListenAndServe())
 }
 
 func envOr(k, def string) string {
@@ -123,7 +124,7 @@ type contactInput struct {
 	Name         string            `json:"name"`
 	Tags         []string          `json:"tags"`
 	Attributes   map[string]string `json:"attributes"`
-	Unsubscribed bool              `json:"unsubscribed"`
+	Unsubscribed *bool             `json:"unsubscribed"` // nil on update keeps the current value
 }
 
 func (in *contactInput) normalize() error {
@@ -167,7 +168,7 @@ func (s *Server) createContact(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusConflict, "a contact with that email already exists")
 		return
 	}
-	c := Contact{ID: newID(), Email: in.Email, Name: in.Name, Tags: in.Tags, Attributes: in.Attributes, Unsubscribed: in.Unsubscribed, CreatedAt: time.Now().UTC()}
+	c := Contact{ID: newID(), Email: in.Email, Name: in.Name, Tags: in.Tags, Attributes: in.Attributes, Unsubscribed: in.Unsubscribed != nil && *in.Unsubscribed, CreatedAt: time.Now().UTC()}
 	st.s.Contacts[c.ID] = c
 	s.saved(w, 201, c)
 }
@@ -218,7 +219,10 @@ func (s *Server) updateContact(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusConflict, "a contact with that email already exists")
 		return
 	}
-	c.Email, c.Name, c.Tags, c.Attributes, c.Unsubscribed = in.Email, in.Name, in.Tags, in.Attributes, in.Unsubscribed
+	c.Email, c.Name, c.Tags, c.Attributes = in.Email, in.Name, in.Tags, in.Attributes
+	if in.Unsubscribed != nil {
+		c.Unsubscribed = *in.Unsubscribed
+	}
 	st.s.Contacts[c.ID] = c
 	s.saved(w, 200, c)
 }
@@ -472,9 +476,15 @@ func (s *Server) sendCampaign(w http.ResponseWriter, r *http.Request) {
 	}
 	recipients := st.members(seg)
 	now := time.Now().UTC()
+	draft := c
 	c.Status, c.Total, c.StartedAt = "sending", len(recipients), &now
 	st.s.Campaigns[c.ID] = c
-	s.saved(w, http.StatusAccepted, c)
+	if err := st.save(); err != nil {
+		st.s.Campaigns[c.ID] = draft // nothing was sent, so it can be tried again
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusAccepted, c)
 	go s.run(c.ID, from, t, recipients)
 }
 
@@ -563,9 +573,13 @@ func (s *Server) getLog(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"log": out})
 }
 
-// unsubscribe handles the link in every email. GET shows a confirmation
-// page; POST (RFC 8058 one-click) returns JSON. Both unsubscribe.
+// unsubscribe handles the link in every email. GET only shows a page with a
+// button, because mail scanners and link previews open every link they see.
+// POST unsubscribes: from that button it answers with a page, and for mail
+// clients' one-click requests (RFC 8058) with JSON.
 func (s *Server) unsubscribe(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
+	fromPage := r.Method == http.MethodPost && r.PostFormValue("confirm") == "1"
 	st := s.Store
 	st.mu.Lock()
 	defer st.mu.Unlock()
@@ -575,7 +589,7 @@ func (s *Server) unsubscribe(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "invalid or expired unsubscribe link")
 		return
 	}
-	if !c.Unsubscribed {
+	if r.Method == http.MethodPost && !c.Unsubscribed {
 		c.Unsubscribed = true
 		st.s.Contacts[id] = c
 		if err := st.save(); err != nil {
@@ -583,14 +597,33 @@ func (s *Server) unsubscribe(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if r.Method == http.MethodPost {
+	if r.Method == http.MethodPost && !fromPage {
 		writeJSON(w, 200, map[string]any{"unsubscribed": true, "email": c.Email})
 		return
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	_, _ = w.Write([]byte(`<!doctype html><meta charset="utf-8"><title>Unsubscribed</title>` +
-		`<p style="font-family:sans-serif">` + html.EscapeString(c.Email) + ` has been unsubscribed. You will not receive further campaigns.</p>`))
+	_ = unsubPage.Execute(w, c)
 }
+
+var unsubPage = template.Must(template.New("unsub").Parse(`<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>{{if .Unsubscribed}}Unsubscribed{{else}}Unsubscribe{{end}}</title>
+<style>
+  :root { color-scheme: light dark; }
+  body { font: 1.0625rem/1.55 system-ui, sans-serif; max-width: 30rem; margin: 18vh auto; padding: 0 1.25rem; }
+  h1 { font-size: 2rem; line-height: 1.1; letter-spacing: -0.03em; font-weight: 600; margin: 0 0 0.75rem; }
+  button { font: 600 1rem system-ui, sans-serif; color: #fff; background: #1f55e0; border: 0; border-radius: 99px; padding: 0.85rem 1.5rem; cursor: pointer; }
+</style>
+{{if .Unsubscribed}}<h1>You're unsubscribed</h1>
+<p>{{.Email}} has been unsubscribed. You will not receive further campaigns.</p>
+{{else}}<h1>Unsubscribe?</h1>
+<p>{{.Email}} will stop receiving these emails.</p>
+<form method="post"><button name="confirm" value="1">Unsubscribe</button></form>
+{{end}}</html>
+`))
 
 // ---- helpers ----
 
